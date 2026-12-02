@@ -26,7 +26,7 @@ st.markdown(
     unsafe_allow_html=True
 )
 
-st.title("AI Resume-Based Job Finder & ATS Resume Tailor")
+st.title("AI Resume-Based Job Finder & ATS Resume Tailor by Saravanan Arumugam")
 
 # Automatically falls back to the next model if one hits a 503 high-demand spike
 FALLBACK_MODELS = [
