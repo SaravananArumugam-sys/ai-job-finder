@@ -4,6 +4,7 @@ import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
+from io import BytesIO
 import pandas as pd
 import streamlit as st
 from pypdf import PdfReader
@@ -12,7 +13,7 @@ from jobspy import scrape_jobs
 from google import genai
 
 st.set_page_config(page_title="AI Resume Job Finder", layout="wide")
-st.title("AI Resume-Based Job Finder (Fast & Skills-Powered)")
+st.title("AI Resume-Based Job Finder & Resume Tailor")
 
 # Automatically falls back to the next model if one hits a 503 high-demand spike
 FALLBACK_MODELS = [
@@ -143,13 +144,20 @@ selected_gccs = st.sidebar.multiselect(
 )
 
 # --- Helper Functions ---
-def extract_resume_text(uploaded_file):
-    if uploaded_file.name.lower().endswith(".pdf"):
-        reader = PdfReader(uploaded_file)
+def extract_resume_text(file_bytes, filename):
+    if filename.lower().endswith(".pdf"):
+        reader = PdfReader(BytesIO(file_bytes))
         return "\n".join(page.extract_text() or "" for page in reader.pages)
-    if uploaded_file.name.lower().endswith(".docx"):
-        doc = Document(uploaded_file)
-        return "\n".join(p.text for p in doc.paragraphs)
+    if filename.lower().endswith(".docx"):
+        doc = Document(BytesIO(file_bytes))
+        parts = [p.text for p in doc.paragraphs if p.text.strip()]
+        for table in doc.tables:
+            for row in table.rows:
+                for cell in row.cells:
+                    for p in cell.paragraphs:
+                        if p.text.strip():
+                            parts.append(p.text)
+        return "\n".join(parts)
     return ""
 
 def clean_json_text(raw_text):
@@ -305,8 +313,104 @@ def score_job_batch(client, profile, batch_items):
         pass
     return results_map
 
+def replace_paragraph_preserve_style(paragraph, new_text):
+    """Replace paragraph text while keeping the first run's font, size, and style."""
+    if not paragraph.runs:
+        paragraph.text = new_text
+        return
+    paragraph.runs[0].text = new_text
+    for run in paragraph.runs[1:]:
+        run.text = ""
+
+def tailor_docx_resume(client, file_bytes, job_title, company, job_desc):
+    """Tailor a .docx resume in-place so the exact layout and formatting are preserved."""
+    doc = Document(BytesIO(file_bytes))
+    para_map = {}
+    para_list = []
+    seen_elements = set()
+
+    def collect_paragraph(p, pid):
+        if p._element in seen_elements:
+            return
+        seen_elements.add(p._element)
+        txt = p.text.strip()
+        if len(txt) >= 20:
+            para_map[pid] = p
+            para_list.append({"id": pid, "text": txt})
+
+    for i, p in enumerate(doc.paragraphs):
+        collect_paragraph(p, f"p_{i}")
+
+    for t_i, table in enumerate(doc.tables):
+        for r_i, row in enumerate(table.rows):
+            for c_i, cell in enumerate(row.cells):
+                for p_i, p in enumerate(cell.paragraphs):
+                    collect_paragraph(p, f"t_{t_i}_{r_i}_{c_i}_{p_i}")
+
+    prompt = f"""
+    You are an expert ATS Resume Writer. Tailor the candidate's resume paragraphs to align with the target job's KRA / requirements.
+
+    Target Job Title: {job_title}
+    Target Company: {company}
+    Target Job Description / KRA:
+    {str(job_desc)[:3000]}
+
+    Resume Paragraphs (JSON):
+    {json.dumps(para_list[:80])}
+
+    STRICT RULES:
+    1. ONLY modify paragraphs that are part of the Professional Summary, Core Skills, or Work Experience bullet points.
+    2. DO NOT modify or include IDs for: Name, Contact Info, Company Names, Job Dates, Degrees/Education, or Section Headings.
+    3. Keep each rewritten paragraph roughly the SAME LENGTH as the original so the resume page layout does not break.
+    4. NEVER invent fake companies, degrees, or experience. Reframe existing real experience using the target job's keywords and KRA language.
+
+    Return ONLY valid JSON with these exact keys:
+    - "updates": object mapping paragraph "id" to its rewritten text string (include only the paragraphs you improved)
+    - "changes_summary": list of 3-5 short bullet strings summarizing the key ATS/KRA improvements made
+    """
+    raw = call_gemini_with_fallback(client, prompt)
+    result = parse_json_dict(raw, {"updates": {}, "changes_summary": []})
+    updates = result.get("updates", {})
+    changes_summary = result.get("changes_summary", [])
+
+    applied_count = 0
+    if isinstance(updates, dict):
+        for pid, new_text in updates.items():
+            if pid in para_map and isinstance(new_text, str) and new_text.strip():
+                replace_paragraph_preserve_style(para_map[pid], new_text.strip())
+                applied_count += 1
+
+    output_buf = BytesIO()
+    doc.save(output_buf)
+    output_buf.seek(0)
+    return output_buf.getvalue(), applied_count, changes_summary
+
+def tailor_pdf_suggestions(client, resume_text, job_title, company, job_desc):
+    """Generate tailored resume text for PDF uploads (since PDFs cannot be edited in-place)."""
+    prompt = f"""
+    You are an expert ATS Resume Writer. Tailor the candidate's resume content for this target job's KRA / requirements without inventing fake experience.
+
+    Target Job Title: {job_title}
+    Target Company: {company}
+    Target Job Description / KRA:
+    {str(job_desc)[:3000]}
+
+    Candidate Resume:
+    {resume_text[:6000]}
+
+    Return ONLY valid JSON with these exact keys:
+    - "tailored_summary": rewritten 3-4 line professional summary aligned to this role
+    - "skills_to_highlight": list of top 8-10 matching ATS keywords/skills from the candidate's background
+    - "tailored_bullets": list of 5-6 rewritten experience bullet points tailored to the job's KRA
+    """
+    raw = call_gemini_with_fallback(client, prompt)
+    return parse_json_dict(raw, {})
+
 # --- Main App Flow ---
-uploaded_file = st.file_uploader("Upload your Resume (PDF or DOCX)", type=["pdf", "docx"])
+uploaded_file = st.file_uploader(
+    "Upload your Resume (.docx recommended for exact-format auto-tailoring, or .pdf)",
+    type=["docx", "pdf"]
+)
 
 if uploaded_file and api_key:
     client = genai.Client(api_key=api_key.strip())
@@ -318,10 +422,13 @@ if uploaded_file and api_key:
             st.error("Please select at least one job portal in the sidebar.")
             st.stop()
 
+        file_bytes = uploaded_file.getvalue()
+        filename = uploaded_file.name
+
         with st.spinner("Extracting your domain, skills, and responsibilities..."):
-            resume_text = extract_resume_text(uploaded_file)
+            resume_text = extract_resume_text(file_bytes, filename)
             if not resume_text.strip():
-                st.error("Could not extract text from this file. Please upload a text-based PDF or DOCX.")
+                st.error("Could not extract text from this file. Please upload a text-based DOCX or PDF.")
                 st.stop()
             try:
                 profile = analyze_resume(client, resume_text)
@@ -335,19 +442,6 @@ if uploaded_file and api_key:
         if not search_queries:
             st.error("Could not generate search queries from the resume. Please try again.")
             st.stop()
-
-        st.subheader("Extracted Profile")
-        col1, col2 = st.columns(2)
-        col1.write(f"**Domain:** {profile.get('domain', 'N/A')}")
-        col1.write(f"**Experience:** {profile.get('experience_years', 'N/A')} years")
-        col1.write(f"**Key Functions:** {profile.get('key_responsibilities', 'N/A')}")
-        col2.write(f"**Core Skills:** {', '.join(profile.get('core_skills', []))}")
-        col2.write(f"**Skill/Domain Search Queries:** {', '.join(search_queries)}")
-
-        st.info(
-            f"Searching across portals & {len(selected_gccs)} selected GCCs in **{location}** "
-            f"(Last **{max_days} days** only)"
-        )
 
         hours_limit = max_days * 24
         scrape_tasks = []
@@ -387,12 +481,8 @@ if uploaded_file and api_key:
                     if df is not None:
                         all_jobs.append(df)
 
-        if not all_jobs:
-            st.warning(
-                f"No jobs found within the last {max_days} days. "
-                "Try increasing the days slider slightly."
-            )
-        else:
+        final_df = pd.DataFrame()
+        if all_jobs:
             jobs_df = pd.concat(all_jobs, ignore_index=True)
             if "job_url" in jobs_df.columns:
                 jobs_df = jobs_df.dropna(subset=["job_url"])
@@ -402,9 +492,7 @@ if uploaded_file and api_key:
                 mask = jobs_df["date_posted"].apply(lambda d: is_within_max_days(d, max_days))
                 jobs_df = jobs_df[mask].reset_index(drop=True)
 
-            if jobs_df.empty:
-                st.warning(f"Jobs were found, but none were posted within the last {max_days} days.")
-            else:
+            if not jobs_df.empty:
                 total_jobs = len(jobs_df)
                 total_batches = (total_jobs + BATCH_SIZE - 1) // BATCH_SIZE
                 progress = st.progress(
@@ -455,39 +543,150 @@ if uploaded_file and api_key:
                     dates = jobs_df["date_posted"].astype(str).str[:10]
                     jobs_df["date_posted"] = dates.replace({"NaT": "", "None": "", "nan": ""})
 
-                display_cols = [
-                    "priority", "match_score", "date_posted", "site",
-                    "title", "company", "location", "matched_skills",
-                    "match_reason", "job_url"
-                ]
-                final_df = jobs_df[[c for c in display_cols if c in jobs_df.columns]].sort_values(
+                jobs_df = jobs_df.sort_values(
                     by=["priority", "match_score"], ascending=[False, False]
-                )
+                ).reset_index(drop=True)
+                final_df = jobs_df
 
-                elapsed = round(time.time() - start_time, 1)
-                st.subheader(
-                    f"Top Matched Jobs ({len(final_df)} found in last {max_days} days • Completed in {elapsed}s)"
-                )
-                st.dataframe(
-                    final_df,
-                    use_container_width=True,
-                    hide_index=True,
-                    column_config={
-                        "job_url": st.column_config.LinkColumn(
-                            "Apply Link", display_text="Apply Now"
-                        ),
-                        "match_score": st.column_config.ProgressColumn(
-                            "Match %", min_value=0, max_value=100, format="%d%%"
-                        )
-                    }
-                )
+        # Save everything to session_state so Resume Tailoring doesn't clear results
+        st.session_state["search_done"] = True
+        st.session_state["profile"] = profile
+        st.session_state["search_queries"] = search_queries
+        st.session_state["final_df"] = final_df
+        st.session_state["elapsed"] = round(time.time() - start_time, 1)
+        st.session_state["resume_bytes"] = file_bytes
+        st.session_state["resume_filename"] = filename
+        st.session_state["resume_text"] = resume_text
+        st.session_state["tailored_result"] = None
 
-                csv = final_df.to_csv(index=False).encode("utf-8")
+# --- Display Saved Results & Resume Tailor ---
+if st.session_state.get("search_done"):
+    profile = st.session_state["profile"]
+    search_queries = st.session_state["search_queries"]
+    final_df = st.session_state["final_df"]
+    elapsed = st.session_state["elapsed"]
+
+    st.subheader("Extracted Profile")
+    col1, col2 = st.columns(2)
+    col1.write(f"**Domain:** {profile.get('domain', 'N/A')}")
+    col1.write(f"**Experience:** {profile.get('experience_years', 'N/A')} years")
+    col1.write(f"**Key Functions:** {profile.get('key_responsibilities', 'N/A')}")
+    col2.write(f"**Core Skills:** {', '.join(profile.get('core_skills', []))}")
+    col2.write(f"**Skill/Domain Search Queries:** {', '.join(search_queries)}")
+
+    if final_df.empty:
+        st.warning(f"No jobs found within the last {max_days} days. Try increasing the days slider slightly.")
+    else:
+        display_cols = [
+            "priority", "match_score", "date_posted", "site",
+            "title", "company", "location", "matched_skills",
+            "match_reason", "job_url"
+        ]
+        table_df = final_df[[c for c in display_cols if c in final_df.columns]]
+
+        st.subheader(
+            f"Top Matched Jobs ({len(table_df)} found in last {max_days} days • Completed in {elapsed}s)"
+        )
+        st.dataframe(
+            table_df,
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "job_url": st.column_config.LinkColumn("Apply Link", display_text="Apply Now"),
+                "match_score": st.column_config.ProgressColumn(
+                    "Match %", min_value=0, max_value=100, format="%d%%"
+                )
+            }
+        )
+
+        csv = table_df.to_csv(index=False).encode("utf-8")
+        st.download_button("Download Results (CSV)", csv, "matched_jobs.csv", "text/csv")
+
+        # --- Resume Tailor Section ---
+        st.markdown("---")
+        st.subheader("✨ Tailor Your Resume for a Matched Job (KRA-Aligned)")
+
+        job_options = [
+            f"{i + 1}. [{row.get('match_score', 0)}%] {row.get('title', 'Role')} — {row.get('company', 'Company')}"
+            for i, row in final_df.iterrows()
+        ]
+        selected_label = st.selectbox("Select a job to tailor your resume for:", job_options)
+        selected_idx = job_options.index(selected_label)
+        selected_job = final_df.iloc[selected_idx]
+
+        if st.button("Generate Tailored Resume for This Job"):
+            if not api_key:
+                st.error("Gemini API Key is required.")
+            else:
+                client = genai.Client(api_key=api_key.strip())
+                r_bytes = st.session_state["resume_bytes"]
+                r_name = st.session_state["resume_filename"]
+                r_text = st.session_state["resume_text"]
+                j_title = str(selected_job.get("title", "Role"))
+                j_company = str(selected_job.get("company", "Company"))
+                j_desc = str(selected_job.get("description", ""))
+
+                with st.spinner(f"Tailoring your resume to match {j_title} at {j_company}..."):
+                    try:
+                        if r_name.lower().endswith(".docx"):
+                            out_bytes, count, summary = tailor_docx_resume(
+                                client, r_bytes, j_title, j_company, j_desc
+                            )
+                            safe_co = re.sub(r"[^A-Za-z0-9]+", "_", j_company).strip("_")[:25]
+                            st.session_state["tailored_result"] = {
+                                "type": "docx",
+                                "bytes": out_bytes,
+                                "filename": f"Tailored_Resume_{safe_co}.docx",
+                                "count": count,
+                                "summary": summary,
+                                "job_label": f"{j_title} at {j_company}"
+                            }
+                        else:
+                            suggestions = tailor_pdf_suggestions(
+                                client, r_text, j_title, j_company, j_desc
+                            )
+                            st.session_state["tailored_result"] = {
+                                "type": "pdf",
+                                "suggestions": suggestions,
+                                "job_label": f"{j_title} at {j_company}"
+                            }
+                    except Exception as e:
+                        st.error(f"Could not tailor resume right now: {e}")
+
+        # Display Tailored Output
+        t_res = st.session_state.get("tailored_result")
+        if t_res:
+            if t_res["type"] == "docx":
+                st.success(
+                    f"Updated **{t_res['count']} sections/bullets** for **{t_res['job_label']}** "
+                    "while preserving your original Word layout!"
+                )
+                if t_res["summary"]:
+                    st.write("**Key KRA / ATS Improvements Made:**")
+                    for item in t_res["summary"]:
+                        st.write(f"- {item}")
                 st.download_button(
-                    "Download Results (CSV)", csv, "matched_jobs.csv", "text/csv"
+                    label=f"⬇️ Download {t_res['filename']}",
+                    data=t_res["bytes"],
+                    file_name=t_res["filename"],
+                    mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
                 )
+            else:
+                st.info(
+                    f"Showing tailored KRA content for **{t_res['job_label']}**. "
+                    "Tip: Upload your resume as a **.docx** file next time to download it directly in your exact format!"
+                )
+                sug = t_res["suggestions"]
+                st.write("**Tailored Professional Summary:**")
+                st.write(sug.get("tailored_summary", ""))
+                st.write("**Key Skills to Highlight:**")
+                st.write(", ".join(sug.get("skills_to_highlight", [])))
+                st.write("**Tailored Experience Bullets:**")
+                for b in sug.get("tailored_bullets", []):
+                    st.write(f"- {b}")
 
-        # 1-Click Niche Portal Links
+    # 1-Click Niche Portal Links
+    if search_queries:
         q = urllib.parse.quote(search_queries[0])
         city = urllib.parse.quote(location.split(",")[0].strip())
         st.markdown("---")
@@ -506,10 +705,10 @@ if uploaded_file and api_key:
             f"[https://www.fincrimecareers.com/jobs/?q=](https://www.fincrimecareers.com/jobs/?q=){q}&l={city}"
         )
 
-        # 1-Click Official GCC Career Portals
-        if selected_gccs:
-            st.markdown("---")
-            st.subheader("Official GCC / Bank Career Portals")
-            cols = st.columns(4)
-            for idx, gcc in enumerate(selected_gccs):
-                cols[idx % 4].link_button(f"{gcc} Careers", GCC_COMPANIES[gcc]["url"])
+    # 1-Click Official GCC Career Portals
+    if selected_gccs:
+        st.markdown("---")
+        st.subheader("Official GCC / Bank Career Portals")
+        cols = st.columns(4)
+        for idx, gcc in enumerate(selected_gccs):
+            cols[idx % 4].link_button(f"{gcc} Careers", GCC_COMPANIES[gcc]["url"])
