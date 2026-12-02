@@ -1,0 +1,505 @@
+import json
+import re
+import time
+import urllib.parse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta
+import pandas as pd
+import streamlit as st
+from pypdf import PdfReader
+from docx import Document
+from jobspy import scrape_jobs
+from google import genai
+
+st.set_page_config(page_title="AI Resume Job Finder", layout="wide")
+st.title("AI Resume-Based Job Finder (Fast & Skills-Powered)")
+
+# Automatically falls back to the next model if one hits a 503 high-demand spike
+FALLBACK_MODELS = [
+    "gemini-3.5-flash-lite",
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite"
+]
+BATCH_SIZE = 10  # Score 10 jobs per Gemini API call
+
+GCC_COMPANIES = {
+    "Citi": {
+        "aliases": ["citi", "citibank"],
+        "url": "https://jobs.citi.com/location/india-jobs/287/1269750/2/search-jobs"
+    },
+    "NatWest": {
+        "aliases": ["natwest", "natwest group", "rbs"],
+        "url": "https://jobs.natwestgroup.com/search/jobs/in/country/india"
+    },
+    "BNY": {
+        "aliases": ["bny", "bny mellon", "bank of new york"],
+        "url": "https://eofe.fa.us2.oraclecloud.com/hcmUI/CandidateExperience/en/sites/BNY-Careers/jobs"
+    },
+    "Standard Chartered": {
+        "aliases": ["standard chartered"],
+        "url": "https://jobs.standardchartered.com/"
+    },
+    "HSBC": {
+        "aliases": ["hsbc"],
+        "url": "https://mycareer.hsbc.com/en_GB/external/SearchJobs"
+    },
+    "JPMorgan": {
+        "aliases": ["jpmorgan", "jp morgan", "jpmorgan chase"],
+        "url": "https://jpmc.fa.oraclecloud.com/hcmUI/CandidateExperience/en/sites/CX_1001/requisitions"
+    },
+    "Barclays": {
+        "aliases": ["barclays"],
+        "url": "https://search.jobs.barclays/"
+    },
+    "Deutsche Bank": {
+        "aliases": ["deutsche bank"],
+        "url": "https://careers.db.com/"
+    },
+    "MUFG": {
+        "aliases": ["mufg"],
+        "url": "https://careers.mufgamericas.com/"
+    },
+    "Northern Trust": {
+        "aliases": ["northern trust"],
+        "url": "https://careers.northerntrust.com/"
+    },
+    "ANZ": {
+        "aliases": ["anz"],
+        "url": "https://careers.anz.com/"
+    },
+    "Bank of America": {
+        "aliases": ["bank of america", "bofa"],
+        "url": "https://careers.bankofamerica.com/en-us/job-search"
+    },
+    "TCS": {
+        "aliases": ["tcs", "tata consultancy"],
+        "url": "https://ibegin.tcs.com/iBegin/login"
+    },
+    "Cognizant (CTS)": {
+        "aliases": ["cognizant", "cts"],
+        "url": "https://careers.cognizant.com/india-en/"
+    },
+    "Accenture": {
+        "aliases": ["accenture"],
+        "url": "https://www.accenture.com/in-en/careers/jobsearch"
+    },
+    "Genpact": {
+        "aliases": ["genpact"],
+        "url": "https://careers.genpact.com/"
+    },
+    "EY": {
+        "aliases": ["ey", "ernst & young"],
+        "url": "https://careers.ey.com/"
+    },
+    "Deloitte": {
+        "aliases": ["deloitte"],
+        "url": "https://jobsindia.deloitte.com/"
+    },
+    "FIS": {
+        "aliases": ["fis", "fis global"],
+        "url": "https://careers.fisglobal.com/"
+    },
+    "Fiserv": {
+        "aliases": ["fiserv"],
+        "url": "https://www.careers.fiserv.com/"
+    },
+    "Wise": {
+        "aliases": ["wise"],
+        "url": "https://wise.jobs/"
+    },
+    "Stripe": {
+        "aliases": ["stripe"],
+        "url": "https://stripe.com/jobs/search"
+    }
+}
+
+# --- Sidebar Configuration ---
+api_key = st.sidebar.text_input("Gemini API Key", type="password")
+location = st.sidebar.text_input("Target Location", value="Chennai, India")
+max_days = st.sidebar.slider("Posted within (Days)", 1, 14, 5)
+results_per_query = st.sidebar.slider("Jobs per portal (per search query)", 3, 15, 5)
+
+selected_sites = st.sidebar.multiselect(
+    "Select Job Portals",
+    ["linkedin", "naukri", "indeed", "glassdoor", "google"],
+    default=["linkedin", "naukri", "indeed", "glassdoor", "google"]
+)
+
+selected_gccs = st.sidebar.multiselect(
+    "Select Target GCCs / Banks",
+    options=list(GCC_COMPANIES.keys()),
+    default=list(GCC_COMPANIES.keys())
+)
+
+# --- Helper Functions ---
+def extract_resume_text(uploaded_file):
+    if uploaded_file.name.lower().endswith(".pdf"):
+        reader = PdfReader(uploaded_file)
+        return "\n".join(page.extract_text() or "" for page in reader.pages)
+    if uploaded_file.name.lower().endswith(".docx"):
+        doc = Document(uploaded_file)
+        return "\n".join(p.text for p in doc.paragraphs)
+    return ""
+
+def clean_json_text(raw_text):
+    if not raw_text:
+        return ""
+    cleaned = raw_text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    return cleaned
+
+def parse_json_dict(raw_text, fallback):
+    try:
+        data = json.loads(clean_json_text(raw_text))
+        if isinstance(data, list) and len(data) > 0:
+            data = data[0]
+        return data if isinstance(data, dict) else fallback
+    except Exception:
+        return fallback
+
+def parse_json_list(raw_text):
+    try:
+        data = json.loads(clean_json_text(raw_text))
+        if isinstance(data, list):
+            return data
+        if isinstance(data, dict):
+            for val in data.values():
+                if isinstance(val, list):
+                    return val
+            return [data]
+    except Exception:
+        pass
+    return []
+
+def call_gemini_with_fallback(client, prompt):
+    """Try each model in FALLBACK_MODELS with retries to survive 503/429 spikes."""
+    last_error = None
+    for model_name in FALLBACK_MODELS:
+        for attempt in range(2):
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config={"response_mime_type": "application/json"}
+                )
+                return response.text
+            except Exception as e:
+                last_error = e
+                err_str = str(e).upper()
+                # If invalid API key, stop immediately (fallback won't help)
+                if "API_KEY_INVALID" in err_str or "400" in err_str:
+                    raise e
+                time.sleep(2 * (attempt + 1))
+    raise last_error
+
+def analyze_resume(client, resume_text):
+    prompt = f"""
+    Deeply analyze this resume based on actual work performed, domain expertise, and technical/functional skills (NOT just past job titles).
+    Return ONLY valid JSON with these exact keys:
+    - "domain": primary industry/domain
+    - "experience_years": estimated total years of experience (number)
+    - "core_skills": list of top 10 technical, domain, and tool skills
+    - "key_responsibilities": short 2-sentence summary of actual day-to-day functions performed
+    - "search_queries": list of 4 short job board search queries (2 to 4 words each) built from DOMAIN + SKILLS + FUNCTIONS
+    - "sweep_keywords": list of 3 broad single/two-word domain or skill keywords for company-level searches
+
+    Resume:
+    {resume_text[:7000]}
+    """
+    raw = call_gemini_with_fallback(client, prompt)
+    return parse_json_dict(raw, {})
+
+def is_within_max_days(date_val, days_limit):
+    if pd.isna(date_val) or not str(date_val).strip():
+        return True
+    text = str(date_val).strip().lower()
+    if any(w in text for w in ["today", "just", "hour", "minute"]):
+        return True
+    if "yesterday" in text:
+        return days_limit >= 1
+    match = re.search(r"(\d+)\s*day", text)
+    if match:
+        return int(match.group(1)) <= days_limit
+    try:
+        posted_date = pd.to_datetime(date_val).date()
+        cutoff_date = (datetime.now() - timedelta(days=days_limit)).date()
+        return posted_date >= cutoff_date
+    except Exception:
+        return True
+
+def is_target_company(company_name, chosen_gccs):
+    name = str(company_name).lower()
+    for gcc in chosen_gccs:
+        for alias in GCC_COMPANIES[gcc]["aliases"]:
+            if alias in name:
+                return True
+    return False
+
+def scrape_task(kwargs):
+    try:
+        df = scrape_jobs(**kwargs)
+        if df is not None and not df.empty:
+            return df
+    except Exception:
+        pass
+    return None
+
+def score_job_batch(client, profile, batch_items):
+    """Score up to 10 jobs in a single Gemini API call with automatic model fallback."""
+    prompt = f"""
+    Evaluate how well each job fits the candidate based on their ACTUAL SKILLS, DOMAIN, AND RESPONSIBILITIES PERFORMED.
+    Do NOT penalize a job just because its title is worded differently from the candidate's past titles.
+
+    Scoring Weights:
+    - 40% Core Skills & Tools match
+    - 35% Industry Domain & Actual Responsibilities/Functions match
+    - 15% Years of Experience / Seniority fit
+    - 10% Job Title alignment
+
+    Candidate Profile: {json.dumps(profile)}
+
+    Jobs to Evaluate:
+    {json.dumps(batch_items)}
+
+    Return ONLY a valid JSON array with one object per job, using these exact keys:
+    - "id": exact integer id from the input job
+    - "match_score": integer from 0 to 100
+    - "matched_skills": comma-separated string of top 3-4 matching skills/domain areas (or "None")
+    - "reason": one short sentence explaining the skill/domain fit or gap
+    """
+    results_map = {}
+    try:
+        raw = call_gemini_with_fallback(client, prompt)
+        items = parse_json_list(raw)
+        for item in items:
+            if isinstance(item, dict) and "id" in item:
+                try:
+                    jid = int(item["id"])
+                except Exception:
+                    continue
+                try:
+                    score_int = max(0, min(100, int(float(item.get("match_score", 0)))))
+                except Exception:
+                    score_int = 0
+                skills = item.get("matched_skills", "")
+                if isinstance(skills, list):
+                    skills = ", ".join(str(s) for s in skills)
+                results_map[jid] = {
+                    "match_score": score_int,
+                    "matched_skills": str(skills),
+                    "reason": str(item.get("reason", ""))
+                }
+    except Exception:
+        pass
+    return results_map
+
+# --- Main App Flow ---
+uploaded_file = st.file_uploader("Upload your Resume (PDF or DOCX)", type=["pdf", "docx"])
+
+if uploaded_file and api_key:
+    client = genai.Client(api_key=api_key.strip())
+
+    if st.button("Analyze Resume & Find Matching Jobs"):
+        start_time = time.time()
+
+        if not selected_sites:
+            st.error("Please select at least one job portal in the sidebar.")
+            st.stop()
+
+        with st.spinner("Extracting your domain, skills, and responsibilities..."):
+            resume_text = extract_resume_text(uploaded_file)
+            if not resume_text.strip():
+                st.error("Could not extract text from this file. Please upload a text-based PDF or DOCX.")
+                st.stop()
+            try:
+                profile = analyze_resume(client, resume_text)
+            except Exception as e:
+                st.error(f"Gemini API is temporarily busy or unavailable. Please wait 30 seconds and try again. Details: {e}")
+                st.stop()
+
+        search_queries = profile.get("search_queries", [])[:4]
+        sweep_keywords = profile.get("sweep_keywords", [])[:3]
+
+        if not search_queries:
+            st.error("Could not generate search queries from the resume. Please try again.")
+            st.stop()
+
+        st.subheader("Extracted Profile")
+        col1, col2 = st.columns(2)
+        col1.write(f"**Domain:** {profile.get('domain', 'N/A')}")
+        col1.write(f"**Experience:** {profile.get('experience_years', 'N/A')} years")
+        col1.write(f"**Key Functions:** {profile.get('key_responsibilities', 'N/A')}")
+        col2.write(f"**Core Skills:** {', '.join(profile.get('core_skills', []))}")
+        col2.write(f"**Skill/Domain Search Queries:** {', '.join(search_queries)}")
+
+        st.info(
+            f"Searching across portals & {len(selected_gccs)} selected GCCs in **{location}** "
+            f"(Last **{max_days} days** only)"
+        )
+
+        hours_limit = max_days * 24
+        scrape_tasks = []
+
+        for query in search_queries:
+            scrape_tasks.append({
+                "site_name": selected_sites,
+                "search_term": query,
+                "google_search_term": f"{query} jobs near {location} since {max_days} days ago",
+                "location": location,
+                "results_wanted": results_per_query,
+                "hours_old": hours_limit,
+                "country_indeed": "India"
+            })
+
+        if selected_gccs and sweep_keywords:
+            keyword_or = "(" + " OR ".join(f'"{kw}"' for kw in sweep_keywords) + ")"
+            clean_names = [g.replace(" (CTS)", "") for g in selected_gccs]
+            for idx in range(0, len(clean_names), 4):
+                batch = clean_names[idx:idx + 4]
+                group_or = "(" + " OR ".join(f'"{c}"' for c in batch) + ")"
+                scrape_tasks.append({
+                    "site_name": ["indeed"],
+                    "search_term": f"{keyword_or} {group_or}",
+                    "location": location,
+                    "results_wanted": 5,
+                    "hours_old": hours_limit,
+                    "country_indeed": "India"
+                })
+
+        all_jobs = []
+        with st.spinner(f"Fetching live jobs in parallel ({len(scrape_tasks)} searches)..."):
+            with ThreadPoolExecutor(max_workers=4) as executor:
+                futures = [executor.submit(scrape_task, task) for task in scrape_tasks]
+                for future in as_completed(futures):
+                    df = future.result()
+                    if df is not None:
+                        all_jobs.append(df)
+
+        if not all_jobs:
+            st.warning(
+                f"No jobs found within the last {max_days} days. "
+                "Try increasing the days slider slightly."
+            )
+        else:
+            jobs_df = pd.concat(all_jobs, ignore_index=True)
+            if "job_url" in jobs_df.columns:
+                jobs_df = jobs_df.dropna(subset=["job_url"])
+                jobs_df = jobs_df.drop_duplicates(subset=["job_url"]).reset_index(drop=True)
+
+            if "date_posted" in jobs_df.columns:
+                mask = jobs_df["date_posted"].apply(lambda d: is_within_max_days(d, max_days))
+                jobs_df = jobs_df[mask].reset_index(drop=True)
+
+            if jobs_df.empty:
+                st.warning(f"Jobs were found, but none were posted within the last {max_days} days.")
+            else:
+                total_jobs = len(jobs_df)
+                total_batches = (total_jobs + BATCH_SIZE - 1) // BATCH_SIZE
+                progress = st.progress(
+                    0, text=f"Batch-scoring {total_jobs} jobs ({total_batches} fast AI calls)..."
+                )
+
+                all_scores_map = {}
+                for b_idx in range(0, total_jobs, BATCH_SIZE):
+                    batch_df = jobs_df.iloc[b_idx:b_idx + BATCH_SIZE]
+                    batch_payload = [
+                        {
+                            "id": int(idx),
+                            "title": str(row.get("title", "")),
+                            "company": str(row.get("company", "")),
+                            "description": str(row.get("description", ""))[:1200]
+                        }
+                        for idx, row in batch_df.iterrows()
+                    ]
+                    batch_results = score_job_batch(client, profile, batch_payload)
+                    all_scores_map.update(batch_results)
+                    done_count = min(b_idx + BATCH_SIZE, total_jobs)
+                    progress.progress(
+                        done_count / total_jobs,
+                        text=f"Scored {done_count} of {total_jobs} jobs..."
+                    )
+
+                progress.empty()
+
+                scores, matched_skills_list, reasons, targets = [], [], [], []
+                for idx, row in jobs_df.iterrows():
+                    res = all_scores_map.get(
+                        int(idx),
+                        {"match_score": 0, "matched_skills": "", "reason": "Skipped (API busy)"}
+                    )
+                    scores.append(res["match_score"])
+                    matched_skills_list.append(res["matched_skills"])
+                    reasons.append(res["reason"])
+                    targets.append(
+                        "⭐ Target" if is_target_company(row.get("company", ""), selected_gccs) else ""
+                    )
+
+                jobs_df["priority"] = targets
+                jobs_df["match_score"] = scores
+                jobs_df["matched_skills"] = matched_skills_list
+                jobs_df["match_reason"] = reasons
+
+                if "date_posted" in jobs_df.columns:
+                    dates = jobs_df["date_posted"].astype(str).str[:10]
+                    jobs_df["date_posted"] = dates.replace({"NaT": "", "None": "", "nan": ""})
+
+                display_cols = [
+                    "priority", "match_score", "date_posted", "site",
+                    "title", "company", "location", "matched_skills",
+                    "match_reason", "job_url"
+                ]
+                final_df = jobs_df[[c for c in display_cols if c in jobs_df.columns]].sort_values(
+                    by=["priority", "match_score"], ascending=[False, False]
+                )
+
+                elapsed = round(time.time() - start_time, 1)
+                st.subheader(
+                    f"Top Matched Jobs ({len(final_df)} found in last {max_days} days • Completed in {elapsed}s)"
+                )
+                st.dataframe(
+                    final_df,
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config={
+                        "job_url": st.column_config.LinkColumn(
+                            "Apply Link", display_text="Apply Now"
+                        ),
+                        "match_score": st.column_config.ProgressColumn(
+                            "Match %", min_value=0, max_value=100, format="%d%%"
+                        )
+                    }
+                )
+
+                csv = final_df.to_csv(index=False).encode("utf-8")
+                st.download_button(
+                    "Download Results (CSV)", csv, "matched_jobs.csv", "text/csv"
+                )
+
+        # 1-Click Niche Portal Links
+        q = urllib.parse.quote(search_queries[0])
+        city = urllib.parse.quote(location.split(",")[0].strip())
+        st.markdown("---")
+        st.subheader("Quick 1-Click Search on Niche Portals")
+        c1, c2, c3 = st.columns(3)
+        c1.link_button(
+            "Search iimjobs",
+            f"[https://www.iimjobs.com/search/](https://www.iimjobs.com/search/){q.replace('%20', '-')}-jobs"
+        )
+        c2.link_button(
+            "Search Foundit",
+            f"[https://www.foundit.in/srp/results?query=](https://www.foundit.in/srp/results?query=){q}&locations={city}&postedDate=7"
+        )
+        c3.link_button(
+            "Search FinCrimeCareers",
+            f"[https://www.fincrimecareers.com/jobs/?q=](https://www.fincrimecareers.com/jobs/?q=){q}&l={city}"
+        )
+
+        # 1-Click Official GCC Career Portals
+        if selected_gccs:
+            st.markdown("---")
+            st.subheader("Official GCC / Bank Career Portals")
+            cols = st.columns(4)
+            for idx, gcc in enumerate(selected_gccs):
+                cols[idx % 4].link_button(f"{gcc} Careers", GCC_COMPANIES[gcc]["url"])

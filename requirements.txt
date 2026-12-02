@@ -1,0 +1,6 @@
+streamlit
+pandas
+pypdf
+python-docx
+python-jobspy
+google-genai
