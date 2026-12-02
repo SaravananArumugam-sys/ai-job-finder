@@ -13,7 +13,7 @@ from jobspy import scrape_jobs
 from google import genai
 
 st.set_page_config(page_title="AI Resume Job Finder", layout="wide")
-st.title("AI Resume-Based Job Finder & Resume Tailor")
+st.title("AI Resume-Based Job Finder & ATS Resume Tailor")
 
 # Automatically falls back to the next model if one hits a 503 high-demand spike
 FALLBACK_MODELS = [
@@ -323,7 +323,7 @@ def replace_paragraph_preserve_style(paragraph, new_text):
         run.text = ""
 
 def tailor_docx_resume(client, file_bytes, job_title, company, job_desc):
-    """Tailor a .docx resume in-place so the exact layout and formatting are preserved."""
+    """Strictly tailor a .docx resume in-place using ONLY truthful data from the original resume."""
     doc = Document(BytesIO(file_bytes))
     para_map = {}
     para_list = []
@@ -348,30 +348,35 @@ def tailor_docx_resume(client, file_bytes, job_title, company, job_desc):
                     collect_paragraph(p, f"t_{t_i}_{r_i}_{c_i}_{p_i}")
 
     prompt = f"""
-    You are an expert ATS Resume Writer. Tailor the candidate's resume paragraphs to align with the target job's KRA / requirements.
+    You are a strict, factual ATS Resume Optimizer. Your job is to optimize the candidate's existing resume paragraphs for ATS compatibility and alignment with the target Job Description (JD) WITHOUT adding a single piece of fake information.
 
     Target Job Title: {job_title}
     Target Company: {company}
     Target Job Description / KRA:
     {str(job_desc)[:3000]}
 
-    Resume Paragraphs (JSON):
+    Original Resume Paragraphs (JSON - THIS IS THE ONLY SOURCE OF TRUTH):
     {json.dumps(para_list[:80])}
 
-    STRICT RULES:
-    1. ONLY modify paragraphs that are part of the Professional Summary, Core Skills, or Work Experience bullet points.
-    2. DO NOT modify or include IDs for: Name, Contact Info, Company Names, Job Dates, Degrees/Education, or Section Headings.
-    3. Keep each rewritten paragraph roughly the SAME LENGTH as the original so the resume page layout does not break.
-    4. NEVER invent fake companies, degrees, or experience. Reframe existing real experience using the target job's keywords and KRA language.
+    NON-NEGOTIABLE ANTI-HALLUCINATION & ATS RULES:
+    1. ZERO FABRICATION: Every skill, tool, software, certification, domain, achievement, and metric in your rewritten text MUST already exist in the Original Resume Paragraphs above. NEVER invent or assume tools, numbers, percentages, years of experience, or responsibilities from the JD that are not in the original resume.
+    2. MATCH-ONLY UPDATES: Only incorporate JD keywords/terminology when the candidate's original resume ALREADY demonstrates that exact skill or function. If a JD requirement is NOT in the candidate's resume, DO NOT add it to the resume—list it under "skipped_jd_requirements" instead.
+    3. PROTECTED FIELDS: NEVER modify or include IDs for Name, Contact Info, Company Names, Job Titles, Employment Dates, Degrees/Education, or Section Headings. Only update Professional Summary, Core Skills, and Work Experience bullet points.
+    4. ATS-FRIENDLY FORMAT: Use clear, standard ATS-parsable phrasing, strong action verbs, and exact matching JD keywords (no buzzword stuffing, no emojis, no special symbols).
+    5. PRESERVE LAYOUT: Keep each rewritten paragraph roughly the SAME character length as the original so page breaks and Word formatting stay intact.
 
     Return ONLY valid JSON with these exact keys:
-    - "updates": object mapping paragraph "id" to its rewritten text string (include only the paragraphs you improved)
-    - "changes_summary": list of 3-5 short bullet strings summarizing the key ATS/KRA improvements made
+    - "updates": object mapping paragraph "id" to its ATS-optimized rewritten text (ONLY include paragraphs that genuinely match the JD and were improved)
+    - "changes_summary": list of 3-5 short bullet strings explaining the factual ATS optimizations made
+    - "skipped_jd_requirements": list of JD skills/requirements intentionally NOT added because they were not found in the original resume
     """
     raw = call_gemini_with_fallback(client, prompt)
-    result = parse_json_dict(raw, {"updates": {}, "changes_summary": []})
+    result = parse_json_dict(
+        raw, {"updates": {}, "changes_summary": [], "skipped_jd_requirements": []}
+    )
     updates = result.get("updates", {})
     changes_summary = result.get("changes_summary", [])
+    skipped_reqs = result.get("skipped_jd_requirements", [])
 
     applied_count = 0
     if isinstance(updates, dict):
@@ -383,25 +388,31 @@ def tailor_docx_resume(client, file_bytes, job_title, company, job_desc):
     output_buf = BytesIO()
     doc.save(output_buf)
     output_buf.seek(0)
-    return output_buf.getvalue(), applied_count, changes_summary
+    return output_buf.getvalue(), applied_count, changes_summary, skipped_reqs
 
 def tailor_pdf_suggestions(client, resume_text, job_title, company, job_desc):
-    """Generate tailored resume text for PDF uploads (since PDFs cannot be edited in-place)."""
+    """Generate strictly factual ATS-optimized suggestions for PDF uploads."""
     prompt = f"""
-    You are an expert ATS Resume Writer. Tailor the candidate's resume content for this target job's KRA / requirements without inventing fake experience.
+    You are a strict, factual ATS Resume Optimizer. Optimize the candidate's resume content for this target Job Description (JD) WITHOUT inventing any fake information.
 
     Target Job Title: {job_title}
     Target Company: {company}
     Target Job Description / KRA:
     {str(job_desc)[:3000]}
 
-    Candidate Resume:
+    Original Candidate Resume (ONLY SOURCE OF TRUTH):
     {resume_text[:6000]}
 
+    NON-NEGOTIABLE RULES:
+    1. ZERO FABRICATION: Do NOT invent any skill, tool, metric, certification, or responsibility not explicitly present in the Original Candidate Resume.
+    2. MATCH-ONLY UPDATES: Only include JD keywords that genuinely match the candidate's actual documented experience.
+    3. ATS-FRIENDLY: Use clean, standard ATS terminology and strong action verbs.
+
     Return ONLY valid JSON with these exact keys:
-    - "tailored_summary": rewritten 3-4 line professional summary aligned to this role
-    - "skills_to_highlight": list of top 8-10 matching ATS keywords/skills from the candidate's background
-    - "tailored_bullets": list of 5-6 rewritten experience bullet points tailored to the job's KRA
+    - "tailored_summary": rewritten 3-4 line ATS-friendly professional summary using ONLY facts from the original resume
+    - "skills_to_highlight": list of matching ATS keywords/skills that exist in BOTH the original resume and the JD
+    - "tailored_bullets": list of 5-6 rewritten experience bullets from the original resume optimized for ATS
+    - "skipped_jd_requirements": list of JD skills/requirements intentionally NOT added because they were not found in the original resume
     """
     raw = call_gemini_with_fallback(client, prompt)
     return parse_json_dict(raw, {})
@@ -604,7 +615,7 @@ if st.session_state.get("search_done"):
 
         # --- Resume Tailor Section ---
         st.markdown("---")
-        st.subheader("✨ Tailor Your Resume for a Matched Job (KRA-Aligned)")
+        st.subheader("✨ Tailor Your Resume for a Matched Job (Strict Factual & ATS-Friendly)")
 
         job_options = [
             f"{i + 1}. [{row.get('match_score', 0)}%] {row.get('title', 'Role')} — {row.get('company', 'Company')}"
@@ -614,7 +625,7 @@ if st.session_state.get("search_done"):
         selected_idx = job_options.index(selected_label)
         selected_job = final_df.iloc[selected_idx]
 
-        if st.button("Generate Tailored Resume for This Job"):
+        if st.button("Generate Strict ATS-Tailored Resume"):
             if not api_key:
                 st.error("Gemini API Key is required.")
             else:
@@ -626,19 +637,20 @@ if st.session_state.get("search_done"):
                 j_company = str(selected_job.get("company", "Company"))
                 j_desc = str(selected_job.get("description", ""))
 
-                with st.spinner(f"Tailoring your resume to match {j_title} at {j_company}..."):
+                with st.spinner(f"Optimizing your actual resume data for {j_title} at {j_company}..."):
                     try:
                         if r_name.lower().endswith(".docx"):
-                            out_bytes, count, summary = tailor_docx_resume(
+                            out_bytes, count, summary, skipped = tailor_docx_resume(
                                 client, r_bytes, j_title, j_company, j_desc
                             )
                             safe_co = re.sub(r"[^A-Za-z0-9]+", "_", j_company).strip("_")[:25]
                             st.session_state["tailored_result"] = {
                                 "type": "docx",
                                 "bytes": out_bytes,
-                                "filename": f"Tailored_Resume_{safe_co}.docx",
+                                "filename": f"ATS_Tailored_Resume_{safe_co}.docx",
                                 "count": count,
                                 "summary": summary,
+                                "skipped": skipped,
                                 "job_label": f"{j_title} at {j_company}"
                             }
                         else:
@@ -658,13 +670,18 @@ if st.session_state.get("search_done"):
         if t_res:
             if t_res["type"] == "docx":
                 st.success(
-                    f"Updated **{t_res['count']} sections/bullets** for **{t_res['job_label']}** "
-                    "while preserving your original Word layout!"
+                    f"Updated **{t_res['count']} matching sections/bullets** for **{t_res['job_label']}** "
+                    "using only your real resume data while preserving your original Word layout!"
                 )
                 if t_res["summary"]:
-                    st.write("**Key KRA / ATS Improvements Made:**")
+                    st.write("**Factual ATS Optimizations Made:**")
                     for item in t_res["summary"]:
                         st.write(f"- {item}")
+                if t_res.get("skipped"):
+                    st.info(
+                        "**JD Requirements Intentionally Skipped (not in your original resume):** "
+                        + ", ".join(str(s) for s in t_res["skipped"])
+                    )
                 st.download_button(
                     label=f"⬇️ Download {t_res['filename']}",
                     data=t_res["bytes"],
@@ -673,17 +690,22 @@ if st.session_state.get("search_done"):
                 )
             else:
                 st.info(
-                    f"Showing tailored KRA content for **{t_res['job_label']}**. "
-                    "Tip: Upload your resume as a **.docx** file next time to download it directly in your exact format!"
+                    f"Showing strictly factual ATS-tailored content for **{t_res['job_label']}**. "
+                    "Tip: Upload your resume as a **.docx** file to download it directly in your exact format."
                 )
                 sug = t_res["suggestions"]
-                st.write("**Tailored Professional Summary:**")
+                st.write("**ATS-Optimized Professional Summary:**")
                 st.write(sug.get("tailored_summary", ""))
-                st.write("**Key Skills to Highlight:**")
+                st.write("**Matching Skills to Highlight:**")
                 st.write(", ".join(sug.get("skills_to_highlight", [])))
-                st.write("**Tailored Experience Bullets:**")
+                st.write("**ATS-Optimized Experience Bullets:**")
                 for b in sug.get("tailored_bullets", []):
                     st.write(f"- {b}")
+                if sug.get("skipped_jd_requirements"):
+                    st.info(
+                        "**JD Requirements Intentionally Skipped (not in your original resume):** "
+                        + ", ".join(str(s) for s in sug["skipped_jd_requirements"])
+                    )
 
     # 1-Click Niche Portal Links
     if search_queries:
