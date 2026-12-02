@@ -114,7 +114,18 @@ GCC_COMPANIES = {
 }
 
 # --- Sidebar Configuration ---
-api_key = st.sidebar.text_input("Gemini API Key", type="password")
+api_key = ""
+try:
+    if "GEMINI_API_KEY" in st.secrets:
+        api_key = st.secrets["GEMINI_API_KEY"]
+except Exception:
+    pass
+
+if api_key:
+    st.sidebar.success("✅ Gemini API Key loaded")
+else:
+    api_key = st.sidebar.text_input("Gemini API Key", type="password")
+
 location = st.sidebar.text_input("Target Location", value="Chennai, India")
 max_days = st.sidebar.slider("Posted within (Days)", 1, 14, 5)
 results_per_query = st.sidebar.slider("Jobs per portal (per search query)", 3, 15, 5)
@@ -188,7 +199,6 @@ def call_gemini_with_fallback(client, prompt):
             except Exception as e:
                 last_error = e
                 err_str = str(e).upper()
-                # If invalid API key, stop immediately (fallback won't help)
                 if "API_KEY_INVALID" in err_str or "400" in err_str:
                     raise e
                 time.sleep(2 * (attempt + 1))
