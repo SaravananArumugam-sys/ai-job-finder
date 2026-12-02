@@ -5,6 +5,7 @@ import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 from io import BytesIO
+from zipfile import BadZipFile
 import pandas as pd
 import streamlit as st
 from pypdf import PdfReader
@@ -241,11 +242,28 @@ selected_gccs = st.sidebar.multiselect(
 
 # --- Helper Functions ---
 def extract_resume_text(file_bytes, filename):
-    if filename.lower().endswith(".pdf"):
-        reader = PdfReader(BytesIO(file_bytes))
-        return "\n".join(page.extract_text() or "" for page in reader.pages)
-    if filename.lower().endswith(".docx"):
-        doc = Document(BytesIO(file_bytes))
+    if not file_bytes:
+        return ""
+    lower_name = filename.lower()
+    if lower_name.endswith(".pdf"):
+        try:
+            reader = PdfReader(BytesIO(file_bytes))
+            return "\n".join(page.extract_text() or "" for page in reader.pages)
+        except Exception:
+            return ""
+    if lower_name.endswith(".docx"):
+        try:
+            doc = Document(BytesIO(file_bytes))
+        except BadZipFile:
+            st.error(
+                "This .docx file appears incomplete or is not a valid Word (.docx) archive. "
+                "Please download/open the file locally first or save/export it as a fresh .docx and try again."
+            )
+            st.stop()
+        except Exception as e:
+            st.error(f"Could not open the .docx file: {e}")
+            st.stop()
+
         parts = [p.text for p in doc.paragraphs if p.text.strip()]
         for table in doc.tables:
             for row in table.rows:
