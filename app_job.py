@@ -26,7 +26,7 @@ st.markdown(
     unsafe_allow_html=True
 )
 
-st.title("AI Resume-Based Job Finder & ATS Resume Tailor by Saravanan Arumugam")
+st.title("AI Resume-Based Job Finder & ATS Resume Tailor")
 
 # Automatically falls back to the next model if one hits a 503 high-demand spike
 FALLBACK_MODELS = [
@@ -374,7 +374,6 @@ def filter_by_selected_portals(df, chosen_portals):
         direct_val = str(row.get("job_url_direct", "")).lower()
         combined_url = f"{url_val} {direct_val}"
 
-        # 1. Check if it matches a selected extended portal by URL
         matched_ext_name = None
         for ext_name, tag in selected_ext:
             if tag in combined_url:
@@ -389,15 +388,12 @@ def filter_by_selected_portals(df, chosen_portals):
         elif site_val == "google" and allow_all_google:
             keep_indices.append(idx)
 
-    filtered_df = df.loc[keep_indices].copy().reset_index(drop=True)
+    filtered_df = df.loc[keep_indices].copy()
     if updated_sites:
-        # Map original indices to new site names before reset_index
-        df_temp = df.loc[keep_indices].copy()
         for orig_idx, new_site in updated_sites.items():
-            df_temp.at[orig_idx, "site"] = new_site
-        filtered_df = df_temp.reset_index(drop=True)
+            filtered_df.at[orig_idx, "site"] = new_site
 
-    return filtered_df
+    return filtered_df.reset_index(drop=True)
 
 def scrape_task(kwargs):
     try:
@@ -611,7 +607,6 @@ if uploaded_file and api_key:
             if JOB_PORTALS[p]["type"] == "extended"
         ]
 
-        # 1. Native jobspy portal searches
         if native_sites:
             for query in search_queries:
                 scrape_tasks.append({
@@ -624,7 +619,6 @@ if uploaded_file and api_key:
                     "country_indeed": "India"
                 })
 
-        # 2. Extended portal searches via Google Jobs index
         for portal_name in extended_portals:
             tag = JOB_PORTALS[portal_name]["query_tag"]
             for query in search_queries[:2]:
@@ -638,7 +632,6 @@ if uploaded_file and api_key:
                     "country_indeed": "India"
                 })
 
-        # 3. Target GCC / Bank company sweeps (ONLY if Indeed is selected)
         if "Indeed" in selected_portals and selected_gccs and sweep_keywords:
             keyword_or = "(" + " OR ".join(f'"{kw}"' for kw in sweep_keywords) + ")"
             clean_names = [g.replace(" (CTS)", "") for g in selected_gccs]
@@ -670,7 +663,6 @@ if uploaded_file and api_key:
                 jobs_df = jobs_df.dropna(subset=["job_url"])
                 jobs_df = jobs_df.drop_duplicates(subset=["job_url"]).reset_index(drop=True)
 
-            # Strictly keep only jobs from the selected portals
             jobs_df = filter_by_selected_portals(jobs_df, selected_portals)
 
             if not jobs_df.empty and "date_posted" in jobs_df.columns:
@@ -733,7 +725,6 @@ if uploaded_file and api_key:
                 ).reset_index(drop=True)
                 final_df = jobs_df
 
-        # Save everything to session_state so Resume Tailoring doesn't clear results
         st.session_state["search_done"] = True
         st.session_state["profile"] = profile
         st.session_state["search_queries"] = search_queries
@@ -785,7 +776,13 @@ if st.session_state.get("search_done"):
         )
 
         csv = table_df.to_csv(index=False).encode("utf-8")
-        st.download_button("Download Results (CSV)", csv, "matched_jobs.csv", "text/csv")
+        st.download_button(
+            "Download Results (CSV)",
+            csv,
+            "matched_jobs.csv",
+            "text/csv",
+            use_container_width=True
+        )
 
         # --- Resume Tailor Section ---
         st.markdown("---")
@@ -799,7 +796,7 @@ if st.session_state.get("search_done"):
         selected_idx = job_options.index(selected_label)
         selected_job = final_df.iloc[selected_idx]
 
-        if st.button("Generate Strict ATS-Tailored Resume"):
+        if st.button("Generate Strict ATS-Tailored Resume", use_container_width=True):
             if not api_key:
                 st.error("Gemini API Key is required.")
             else:
@@ -847,6 +844,13 @@ if st.session_state.get("search_done"):
                     f"Updated **{t_res['count']} matching sections/bullets** for **{t_res['job_label']}** "
                     "using only your real resume data while preserving your original Word layout!"
                 )
+                st.download_button(
+                    label=f"⬇️ Download {t_res['filename']}",
+                    data=t_res["bytes"],
+                    file_name=t_res["filename"],
+                    mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    use_container_width=True
+                )
                 if t_res["summary"]:
                     st.write("**Factual ATS Optimizations Made:**")
                     for item in t_res["summary"]:
@@ -856,12 +860,6 @@ if st.session_state.get("search_done"):
                         "**JD Requirements Intentionally Skipped (not in your original resume):** "
                         + ", ".join(str(s) for s in t_res["skipped"])
                     )
-                st.download_button(
-                    label=f"⬇️ Download {t_res['filename']}",
-                    data=t_res["bytes"],
-                    file_name=t_res["filename"],
-                    mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-                )
             else:
                 st.info(
                     f"Showing strictly factual ATS-tailored content for **{t_res['job_label']}**. "
@@ -881,7 +879,7 @@ if st.session_state.get("search_done"):
                         + ", ".join(str(s) for s in sug["skipped_jd_requirements"])
                     )
 
-    # 1-Click Direct Portal Links (shows selected extended portals, or top 3 niche portals by default)
+    # 1-Click Direct Portal Links
     if search_queries:
         raw_q = search_queries[0]
         raw_city = location.split(",")[0].strip()
