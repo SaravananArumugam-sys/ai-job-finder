@@ -13,6 +13,19 @@ from jobspy import scrape_jobs
 from google import genai
 
 st.set_page_config(page_title="AI Resume Job Finder", layout="wide")
+
+# Hide "Skip to main content" link
+st.markdown(
+    """
+    <style>
+    a[href="#main-content"], [data-testid="stSkipToMainContent"], .stSkipToMainContent {
+        display: none !important;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True
+)
+
 st.title("AI Resume-Based Job Finder & ATS Resume Tailor")
 
 # Automatically falls back to the next model if one hits a 503 high-demand spike
@@ -22,6 +35,90 @@ FALLBACK_MODELS = [
     "gemini-2.5-flash-lite"
 ]
 BATCH_SIZE = 10  # Score 10 jobs per Gemini API call
+
+# Searchable list of 20 job portals (5 native jobspy + 15 extended via Google Jobs & direct links)
+JOB_PORTALS = {
+    "LinkedIn": {"type": "native", "site": "linkedin"},
+    "Naukri": {"type": "native", "site": "naukri"},
+    "Indeed": {"type": "native", "site": "indeed"},
+    "Glassdoor": {"type": "native", "site": "glassdoor"},
+    "Google Jobs": {"type": "native", "site": "google"},
+    "Foundit (Monster)": {
+        "type": "extended",
+        "query_tag": "foundit",
+        "url": "https://www.foundit.in/srp/results?query={q}&locations={city}&postedDate=7"
+    },
+    "iimjobs": {
+        "type": "extended",
+        "query_tag": "iimjobs",
+        "url": "https://www.iimjobs.com/search/{q_dash}-jobs"
+    },
+    "Instahyre": {
+        "type": "extended",
+        "query_tag": "instahyre",
+        "url": "https://www.instahyre.com/search-jobs/"
+    },
+    "Wellfound": {
+        "type": "extended",
+        "query_tag": "wellfound",
+        "url": "https://wellfound.com/jobs"
+    },
+    "Hirist": {
+        "type": "extended",
+        "query_tag": "hirist",
+        "url": "https://www.hirist.tech/search/{q_dash}-jobs"
+    },
+    "Shine": {
+        "type": "extended",
+        "query_tag": "shine",
+        "url": "https://www.shine.com/job-search/{q_dash}-jobs-in-{city_dash}"
+    },
+    "TimesJobs": {
+        "type": "extended",
+        "query_tag": "timesjobs",
+        "url": "https://www.timesjobs.com/candidate/job-search.html?searchType=personalizedSearch&txtKeywords={q}&txtLocation={city}"
+    },
+    "Cutshort": {
+        "type": "extended",
+        "query_tag": "cutshort",
+        "url": "https://cutshort.io/jobs"
+    },
+    "FinCrimeCareers": {
+        "type": "extended",
+        "query_tag": "fincrimecareers",
+        "url": "https://www.fincrimecareers.com/jobs/?q={q}&l={city}"
+    },
+    "eFinancialCareers": {
+        "type": "extended",
+        "query_tag": "efinancialcareers",
+        "url": "https://www.efinancialcareers.com/search/?q={q}&location={city}"
+    },
+    "Apna": {
+        "type": "extended",
+        "query_tag": "apna",
+        "url": "https://apna.co/jobs"
+    },
+    "SimplyHired": {
+        "type": "extended",
+        "query_tag": "simplyhired",
+        "url": "https://www.simplyhired.co.in/search?q={q}&l={city}"
+    },
+    "Jooble": {
+        "type": "extended",
+        "query_tag": "jooble",
+        "url": "https://in.jooble.org/SearchResult?ukw={q}&rgns={city}"
+    },
+    "WorkIndia": {
+        "type": "extended",
+        "query_tag": "workindia",
+        "url": "https://www.workindia.in/jobs/"
+    },
+    "Freshersworld": {
+        "type": "extended",
+        "query_tag": "freshersworld",
+        "url": "https://www.freshersworld.com/jobs/jobsearch/{q_dash}-jobs-in-{city_dash}"
+    }
+}
 
 GCC_COMPANIES = {
     "Citi": {
@@ -122,23 +219,22 @@ try:
 except Exception:
     pass
 
-if api_key:
-    st.sidebar.success("✅ Gemini API Key loaded")
-else:
+# Silently use Secrets when available; only show input box if running locally without Secrets
+if not api_key:
     api_key = st.sidebar.text_input("Gemini API Key", type="password")
 
 location = st.sidebar.text_input("Target Location", value="Chennai, India")
 max_days = st.sidebar.slider("Posted within (Days)", 1, 14, 5)
 results_per_query = st.sidebar.slider("Jobs per portal (per search query)", 3, 15, 5)
 
-selected_sites = st.sidebar.multiselect(
-    "Select Job Portals",
-    ["linkedin", "naukri", "indeed", "glassdoor", "google"],
-    default=["linkedin", "naukri", "indeed", "glassdoor", "google"]
+selected_portals = st.sidebar.multiselect(
+    "Select Job Portals (type to search)",
+    options=list(JOB_PORTALS.keys()),
+    default=["LinkedIn", "Naukri", "Indeed", "Glassdoor", "Google Jobs"]
 )
 
 selected_gccs = st.sidebar.multiselect(
-    "Select Target GCCs / Banks",
+    "Select Target GCCs / Banks (type to search)",
     options=list(GCC_COMPANIES.keys()),
     default=list(GCC_COMPANIES.keys())
 )
@@ -254,6 +350,54 @@ def is_target_company(company_name, chosen_gccs):
             if alias in name:
                 return True
     return False
+
+def filter_by_selected_portals(df, chosen_portals):
+    """Strictly keep only jobs that belong to the user's selected portals."""
+    allowed_native = {
+        JOB_PORTALS[p]["site"]
+        for p in chosen_portals
+        if JOB_PORTALS[p]["type"] == "native"
+    }
+    selected_ext = [
+        (p, JOB_PORTALS[p]["query_tag"].lower())
+        for p in chosen_portals
+        if JOB_PORTALS[p]["type"] == "extended"
+    ]
+    allow_all_google = "Google Jobs" in chosen_portals
+
+    keep_indices = []
+    updated_sites = {}
+
+    for idx, row in df.iterrows():
+        site_val = str(row.get("site", "")).lower().strip()
+        url_val = str(row.get("job_url", "")).lower()
+        direct_val = str(row.get("job_url_direct", "")).lower()
+        combined_url = f"{url_val} {direct_val}"
+
+        # 1. Check if it matches a selected extended portal by URL
+        matched_ext_name = None
+        for ext_name, tag in selected_ext:
+            if tag in combined_url:
+                matched_ext_name = ext_name
+                break
+
+        if matched_ext_name:
+            keep_indices.append(idx)
+            updated_sites[idx] = matched_ext_name
+        elif site_val in allowed_native and site_val != "google":
+            keep_indices.append(idx)
+        elif site_val == "google" and allow_all_google:
+            keep_indices.append(idx)
+
+    filtered_df = df.loc[keep_indices].copy().reset_index(drop=True)
+    if updated_sites:
+        # Map original indices to new site names before reset_index
+        df_temp = df.loc[keep_indices].copy()
+        for orig_idx, new_site in updated_sites.items():
+            df_temp.at[orig_idx, "site"] = new_site
+        filtered_df = df_temp.reset_index(drop=True)
+
+    return filtered_df
 
 def scrape_task(kwargs):
     try:
@@ -429,7 +573,7 @@ if uploaded_file and api_key:
     if st.button("Analyze Resume & Find Matching Jobs"):
         start_time = time.time()
 
-        if not selected_sites:
+        if not selected_portals:
             st.error("Please select at least one job portal in the sidebar.")
             st.stop()
 
@@ -457,18 +601,45 @@ if uploaded_file and api_key:
         hours_limit = max_days * 24
         scrape_tasks = []
 
-        for query in search_queries:
-            scrape_tasks.append({
-                "site_name": selected_sites,
-                "search_term": query,
-                "google_search_term": f"{query} jobs near {location} since {max_days} days ago",
-                "location": location,
-                "results_wanted": results_per_query,
-                "hours_old": hours_limit,
-                "country_indeed": "India"
-            })
+        native_sites = [
+            JOB_PORTALS[p]["site"]
+            for p in selected_portals
+            if JOB_PORTALS[p]["type"] == "native"
+        ]
+        extended_portals = [
+            p for p in selected_portals
+            if JOB_PORTALS[p]["type"] == "extended"
+        ]
 
-        if selected_gccs and sweep_keywords:
+        # 1. Native jobspy portal searches
+        if native_sites:
+            for query in search_queries:
+                scrape_tasks.append({
+                    "site_name": native_sites,
+                    "search_term": query,
+                    "google_search_term": f"{query} jobs near {location} since {max_days} days ago",
+                    "location": location,
+                    "results_wanted": results_per_query,
+                    "hours_old": hours_limit,
+                    "country_indeed": "India"
+                })
+
+        # 2. Extended portal searches via Google Jobs index
+        for portal_name in extended_portals:
+            tag = JOB_PORTALS[portal_name]["query_tag"]
+            for query in search_queries[:2]:
+                scrape_tasks.append({
+                    "site_name": ["google"],
+                    "search_term": query,
+                    "google_search_term": f"{query} {tag} jobs near {location} since {max_days} days ago",
+                    "location": location,
+                    "results_wanted": results_per_query,
+                    "hours_old": hours_limit,
+                    "country_indeed": "India"
+                })
+
+        # 3. Target GCC / Bank company sweeps (ONLY if Indeed is selected)
+        if "Indeed" in selected_portals and selected_gccs and sweep_keywords:
             keyword_or = "(" + " OR ".join(f'"{kw}"' for kw in sweep_keywords) + ")"
             clean_names = [g.replace(" (CTS)", "") for g in selected_gccs]
             for idx in range(0, len(clean_names), 4):
@@ -499,7 +670,10 @@ if uploaded_file and api_key:
                 jobs_df = jobs_df.dropna(subset=["job_url"])
                 jobs_df = jobs_df.drop_duplicates(subset=["job_url"]).reset_index(drop=True)
 
-            if "date_posted" in jobs_df.columns:
+            # Strictly keep only jobs from the selected portals
+            jobs_df = filter_by_selected_portals(jobs_df, selected_portals)
+
+            if not jobs_df.empty and "date_posted" in jobs_df.columns:
                 mask = jobs_df["date_posted"].apply(lambda d: is_within_max_days(d, max_days))
                 jobs_df = jobs_df[mask].reset_index(drop=True)
 
@@ -586,7 +760,7 @@ if st.session_state.get("search_done"):
     col2.write(f"**Skill/Domain Search Queries:** {', '.join(search_queries)}")
 
     if final_df.empty:
-        st.warning(f"No jobs found within the last {max_days} days. Try increasing the days slider slightly.")
+        st.warning("No Job found")
     else:
         display_cols = [
             "priority", "match_score", "date_posted", "site",
@@ -707,25 +881,28 @@ if st.session_state.get("search_done"):
                         + ", ".join(str(s) for s in sug["skipped_jd_requirements"])
                     )
 
-    # 1-Click Niche Portal Links
+    # 1-Click Direct Portal Links (shows selected extended portals, or top 3 niche portals by default)
     if search_queries:
-        q = urllib.parse.quote(search_queries[0])
-        city = urllib.parse.quote(location.split(",")[0].strip())
-        st.markdown("---")
-        st.subheader("Quick 1-Click Search on Niche Portals")
-        c1, c2, c3 = st.columns(3)
-        c1.link_button(
-            "Search iimjobs",
-            f"[https://www.iimjobs.com/search/](https://www.iimjobs.com/search/){q.replace('%20', '-')}-jobs"
-        )
-        c2.link_button(
-            "Search Foundit",
-            f"[https://www.foundit.in/srp/results?query=](https://www.foundit.in/srp/results?query=){q}&locations={city}&postedDate=7"
-        )
-        c3.link_button(
-            "Search FinCrimeCareers",
-            f"[https://www.fincrimecareers.com/jobs/?q=](https://www.fincrimecareers.com/jobs/?q=){q}&l={city}"
-        )
+        raw_q = search_queries[0]
+        raw_city = location.split(",")[0].strip()
+        q = urllib.parse.quote(raw_q)
+        city = urllib.parse.quote(raw_city)
+        q_dash = urllib.parse.quote(raw_q.lower().replace(" ", "-"))
+        city_dash = urllib.parse.quote(raw_city.lower().replace(" ", "-"))
+
+        ext_to_show = [
+            p for p in selected_portals
+            if JOB_PORTALS[p]["type"] == "extended"
+        ]
+        if ext_to_show:
+            st.markdown("---")
+            st.subheader("Quick 1-Click Search on Selected Extended Portals")
+            p_cols = st.columns(4)
+            for idx, p_name in enumerate(ext_to_show):
+                link = JOB_PORTALS[p_name]["url"].format(
+                    q=q, city=city, q_dash=q_dash, city_dash=city_dash
+                )
+                p_cols[idx % 4].link_button(f"Search {p_name}", link)
 
     # 1-Click Official GCC Career Portals
     if selected_gccs:
